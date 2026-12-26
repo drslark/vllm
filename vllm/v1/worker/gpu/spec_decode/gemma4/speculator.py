@@ -51,6 +51,10 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         target_model: nn.Module,
         target_attn_layer_names: set[str],
     ) -> nn.Module:
+        if self.speculative_config.replicate_draft:
+            raise ValueError(
+                "Gemma4 MTP shares the target KV cache and requires matching TP sizes"
+            )
         # The draft keeps the target's model_config, with only the draft EPLB
         # settings applied: Gemma4MTPModel reads its own config from
         # speculative_config.draft_model_config, and pairing the dense draft

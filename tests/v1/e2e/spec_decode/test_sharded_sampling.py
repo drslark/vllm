@@ -16,7 +16,12 @@ from tests.utils import wait_for_memory_to_settle
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
-from .utils import _skip_if_insufficient_gpus_for_tp, get_test_prompts, greedy_sampling
+from .utils import (
+    _skip_if_insufficient_gpus_for_tp,
+    compute_acceptance_rate,
+    get_test_prompts,
+    greedy_sampling,
+)
 
 # Even with in-process scheduling, near-tie tokens still flip on up to 3 of 20
 # prompts in CI, greedy and seeded. A sharding bug diverges wholesale instead.
@@ -25,6 +30,45 @@ MAX_DIVERGENT_PROMPTS = 3
 
 def _is_sharded_sampling_active(worker) -> bool:
     return worker.model_runner.batch_sharder is not None
+
+
+def _mtp_tp_sizes(worker) -> tuple[int, ...]:
+    from vllm.distributed import get_tp_group
+
+    runner = worker.model_runner
+    draft = runner.speculator.model
+    with runner.draft_context():
+        draft_tp = get_tp_group().world_size
+    return (
+        draft_tp,
+        draft.model.embed_tokens.tp_size,
+        draft.lm_head.tp_size,
+        get_tp_group().world_size,
+    )
+
+
+def test_replicated_mtp(vllm_runner, monkeypatch: pytest.MonkeyPatch):
+    """A TP=1 MTP draft must see the full vocabulary on both target ranks."""
+    _skip_if_insufficient_gpus_for_tp(2)
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        "Qwen/Qwen3.5-2B",
+        tensor_parallel_size=2,
+        max_model_len=2048,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        disable_log_stats=False,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 2,
+            "draft_tensor_parallel_size": 1,
+        },
+    ) as runner:
+        assert runner.collective_rpc(_mtp_tp_sizes) == [(1, 1, 1, 2)] * 2
+        runner.llm.generate(
+            ["The capital of France is", "1 2 3 4 5", "The first law of motion"],
+            greedy_sampling(),
+        )
+        assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
 
 
 def test_mtp_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):

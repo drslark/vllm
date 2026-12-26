@@ -50,6 +50,7 @@ from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
     single_pp_stage,
+    single_tp_rank,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -235,6 +236,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        self._replicate_draft = (
+            self.speculative_config is not None
+            and self.speculative_config.replicate_draft
+        )
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
@@ -664,7 +669,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Build and run the draft model in its own workspace lane and as the
         only pipeline stage: it runs whole on the last PP rank."""
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
-            yield
+            if self._replicate_draft:
+                with single_tp_rank():
+                    yield
+            else:
+                yield
 
     def on_target_weights_replaced(self) -> None:
         # Called whenever the target's weights are replaced (reload, weight
@@ -672,6 +681,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_model = self.get_draft_model()
         if draft_model is not None:
             with set_current_vllm_config(self.vllm_config):
+                if self._replicate_draft:
+                    assert isinstance(self.speculator, DraftModelSpeculator)
+                    self.speculator.refresh_vocab()
                 refresh_quantized_lm_heads(draft_model)
                 # Drafts that precompute weights from the target's (e.g. a
                 # folded LM head) re-derive them in place.
@@ -701,7 +713,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and draft_config is not vllm_config.model_config
             and draft_config.model == vllm_config.model_config.model
         ):
-            draft_vllm_config = spec.apply_draft_overrides(vllm_config)
+            draft_config_base = vllm_config
+            if self._replicate_draft:
+                assert isinstance(self.speculator, DraftModelSpeculator)
+                draft_config_base = self.speculator.vllm_config
+            draft_vllm_config = spec.apply_draft_overrides(draft_config_base)
             with self.draft_context(), set_current_vllm_config(draft_vllm_config):
                 reload_weights(
                     draft_vllm_config,
@@ -894,20 +910,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.cudagraph_manager, self.max_num_tokens
             )
         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
-        if isinstance(self.speculator, DraftModelSpeculator):
-            # HACK(woosuk)
-            self.speculator.set_attn(
-                self.model_state,
-                self.kv_cache_config,
-                self.block_tables,
-                self.input_buffers,
-                self.attn_groups,
-                self.kernel_block_sizes,
-            )
-        if self.speculator is not None:
-            # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+        with self.draft_context() if self._replicate_draft else nullcontext():
+            if isinstance(self.speculator, DraftModelSpeculator):
+                # HACK(woosuk)
+                self.speculator.set_attn(
+                    self.model_state,
+                    self.kv_cache_config,
+                    self.block_tables,
+                    self.input_buffers,
+                    self.attn_groups,
+                    self.kernel_block_sizes,
+                )
+            if self.speculator is not None:
+                # After set_attn, so the speculator can size its cudagraph mode
+                # to its own attention support.
+                self.speculator.init_cudagraph_manager(cudagraph_mode)
 
         allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:

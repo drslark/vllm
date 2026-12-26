@@ -16,6 +16,7 @@ from vllm.config import replace as replace_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -171,8 +172,31 @@ class DraftModelSpeculator(BaseSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
         parallel_config = vllm_config.parallel_config
-        dcp = vllm_config.speculative_config.draft_decode_context_parallel_size
-        if dcp and dcp != parallel_config.decode_context_parallel_size:
+        spec = vllm_config.speculative_config
+        dcp = spec.draft_decode_context_parallel_size
+        if spec.replicate_draft:
+            if dcp != 1 or parallel_config.prefill_context_parallel_size > 1:
+                raise ValueError("Replicated draft TP requires draft DCP=1 and PCP=1")
+            if spec.draft_lm_head_quantization is not None:
+                raise ValueError("Quantized draft LM heads require matching TP sizes")
+            if (
+                spec.draft_model_config.is_moe
+                and parallel_config.enable_expert_parallel
+            ):
+                raise ValueError("Expert-parallel drafts require matching TP sizes")
+            self.target_tp_group = get_tp_group()
+            vllm_config = copy.copy(vllm_config)
+            vllm_config.parallel_config = replace_config(
+                parallel_config,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                rank=0,
+                decode_context_parallel_size=1,
+                dbo_schedule=None,
+                enable_batch_sharded_sampling=False,
+            )
+            self.can_reuse_target_attn_metadata = False
+        elif dcp and dcp != parallel_config.decode_context_parallel_size:
             vllm_config = copy.copy(vllm_config)
             vllm_config.parallel_config = replace_config(
                 parallel_config, decode_context_parallel_size=dcp
@@ -309,6 +333,11 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        if self.speculative_config.replicate_draft:
+            from vllm.v1.worker.gpu.spec_decode.draft_tp import replicate_vocab
+
+            self.vocab_replicas = replicate_vocab(self.model, target_model)
+            self.refresh_vocab()
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
@@ -347,6 +376,13 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.max_num_reqs,
                 self.num_speculative_steps,
                 self.device,
+            )
+
+    @torch.no_grad()
+    def refresh_vocab(self) -> None:
+        for replica, source in self.vocab_replicas:
+            torch.distributed.all_gather_into_tensor(
+                replica, source, group=self.target_tp_group.device_group
             )
 
     def free_unused_weights(self, target_model: nn.Module) -> None:

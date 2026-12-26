@@ -64,7 +64,7 @@ class LiLiCorrSpeculator(DFlash2Speculator):
             raise ValueError("LiLiCorr does not support added vocabulary entries.")
         # Candidate embeddings always come from the target; the checkpoint may
         # supply its own candidate LM head.
-        self.target_embeddings = embedding
+        model.candidate_embeddings = embedding
         model.lm_head = lm_head
         return model
 
@@ -94,7 +94,7 @@ class LiLiCorrSpeculator(DFlash2Speculator):
     ) -> torch.Tensor:
         num_reqs = candidate_ids.shape[0]
         return self.model.model.lilicorr(
-            self.target_embeddings(candidate_ids),
+            self.model.candidate_embeddings(candidate_ids),
             unary_logits,
             hidden_states,
             self.anchor_hidden[:num_reqs],
