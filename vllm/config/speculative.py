@@ -490,8 +490,8 @@ class SpeculativeConfig:
     draft_tensor_parallel_size: int | None = Field(default=None, ge=1)
     """The degree of the tensor parallelism for the draft model. Can only be 1
     or the same as the target model's tensor parallel size. With a larger
-    target TP, 1 replicates an independent draft on each target TP rank.
-    Drafts sharing weights or KV cache with the target require matching TP sizes."""
+    target TP, 1 replicates a standalone draft on each target TP rank.
+    Drafts that depend on the target vocabulary require matching TP sizes."""
     draft_decode_context_parallel_size: int | None = Field(default=None, ge=1)
     """The degree of decode context parallelism for the draft model. Can only be
     1 or the same as the target model's decode context parallel size. Defaults to

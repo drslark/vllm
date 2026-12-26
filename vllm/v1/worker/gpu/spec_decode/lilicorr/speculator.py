@@ -64,10 +64,6 @@ class LiLiCorrSpeculator(DFlash2Speculator):
             raise ValueError("LiLiCorr does not support added vocabulary entries.")
         # Candidate embeddings always come from the target; the checkpoint may
         # supply its own candidate LM head.
-        if embedding.tp_size > 1 and self.speculative_config.replicate_draft:
-            raise ValueError(
-                "LiLiCorr shares target embeddings and requires matching TP sizes"
-            )
         self.target_embeddings = embedding
         model.lm_head = lm_head
         return model

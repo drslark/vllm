@@ -174,26 +174,15 @@ class DraftModelSpeculator(BaseSpeculator):
         spec = vllm_config.speculative_config
         dcp = spec.draft_decode_context_parallel_size
         if spec.replicate_draft:
-            if dcp != 1 or parallel_config.prefill_context_parallel_size > 1:
-                raise ValueError("Replicated draft TP requires draft DCP=1 and PCP=1")
-            if spec.draft_lm_head_quantization is not None:
-                raise ValueError("Quantized draft LM heads require matching TP sizes")
-            if (
-                spec.draft_model_config.is_moe
-                and parallel_config.enable_expert_parallel
-            ):
-                raise ValueError("Expert-parallel drafts require matching TP sizes")
+            if not spec.speculator_config.draft_has_own_vocab:
+                raise ValueError(
+                    "Only a standalone draft can use draft_tensor_parallel_size=1 "
+                    "with target TP > 1. Omit it to use the target TP size."
+                )
+            if dcp != 1 or spec.draft_parallel_config.enable_expert_parallel:
+                raise ValueError("Replicated drafts need DCP=1 and EP disabled")
             vllm_config = copy.copy(vllm_config)
-            vllm_config.parallel_config = replace_config(
-                parallel_config,
-                tensor_parallel_size=1,
-                pipeline_parallel_size=1,
-                rank=0,
-                decode_context_parallel_size=1,
-                dbo_schedule=None,
-                enable_batch_sharded_sampling=False,
-            )
-            self.can_reuse_target_attn_metadata = False
+            vllm_config.parallel_config = spec.draft_parallel_config
         elif dcp and dcp != parallel_config.decode_context_parallel_size:
             vllm_config = copy.copy(vllm_config)
             vllm_config.parallel_config = replace_config(
@@ -240,8 +229,8 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         # DP configuration
-        self.dp_size = vllm_config.parallel_config.data_parallel_size
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
+        self.dp_size = parallel_config.data_parallel_size
+        self.dp_rank = parallel_config.data_parallel_rank
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         if vllm_config.parallel_config.use_ubatching:
             # A microbatched target forward builds only per-microbatch metadata.
@@ -331,13 +320,6 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
-        if self.speculative_config.replicate_draft and not set(
-            target_model.parameters()
-        ).isdisjoint(self.model.parameters()):
-            raise ValueError(
-                "A draft that shares weights with the target requires matching TP "
-                "sizes. Omit draft_tensor_parallel_size or set it to the target TP."
-            )
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
