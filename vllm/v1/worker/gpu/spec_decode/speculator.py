@@ -16,7 +16,6 @@ from vllm.config import replace as replace_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
-from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -184,7 +183,6 @@ class DraftModelSpeculator(BaseSpeculator):
                 and parallel_config.enable_expert_parallel
             ):
                 raise ValueError("Expert-parallel drafts require matching TP sizes")
-            self.target_tp_group = get_tp_group()
             vllm_config = copy.copy(vllm_config)
             vllm_config.parallel_config = replace_config(
                 parallel_config,
@@ -333,11 +331,13 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
-        if self.speculative_config.replicate_draft:
-            from vllm.v1.worker.gpu.spec_decode.draft_tp import replicate_vocab
-
-            self.vocab_replicas = replicate_vocab(self.model, target_model)
-            self.refresh_vocab()
+        if self.speculative_config.replicate_draft and not set(
+            target_model.parameters()
+        ).isdisjoint(self.model.parameters()):
+            raise ValueError(
+                "A draft that shares weights with the target requires matching TP "
+                "sizes. Omit draft_tensor_parallel_size or set it to the target TP."
+            )
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
@@ -376,13 +376,6 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.max_num_reqs,
                 self.num_speculative_steps,
                 self.device,
-            )
-
-    @torch.no_grad()
-    def refresh_vocab(self) -> None:
-        for replica, source in self.vocab_replicas:
-            torch.distributed.all_gather_into_tensor(
-                replica, source, group=self.target_tp_group.device_group
             )
 
     def free_unused_weights(self, target_model: nn.Module) -> None:

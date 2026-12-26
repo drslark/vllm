@@ -681,9 +681,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_model = self.get_draft_model()
         if draft_model is not None:
             with set_current_vllm_config(self.vllm_config):
-                if self._replicate_draft:
-                    assert isinstance(self.speculator, DraftModelSpeculator)
-                    self.speculator.refresh_vocab()
                 refresh_quantized_lm_heads(draft_model)
                 # Drafts that precompute weights from the target's (e.g. a
                 # folded LM head) re-derive them in place.
@@ -713,11 +710,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and draft_config is not vllm_config.model_config
             and draft_config.model == vllm_config.model_config.model
         ):
-            draft_config_base = vllm_config
-            if self._replicate_draft:
-                assert isinstance(self.speculator, DraftModelSpeculator)
-                draft_config_base = self.speculator.vllm_config
-            draft_vllm_config = spec.apply_draft_overrides(draft_config_base)
+            draft_vllm_config = spec.apply_draft_overrides(vllm_config)
             with self.draft_context(), set_current_vllm_config(draft_vllm_config):
                 reload_weights(
                     draft_vllm_config,

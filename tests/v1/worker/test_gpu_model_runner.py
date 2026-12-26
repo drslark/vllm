@@ -675,7 +675,6 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
     runner.vllm_config = target_cfg
     runner.get_model = lambda: target_model
     runner.get_draft_model = lambda: draft_model
-    runner._replicate_draft = False
     runner.draft_context = fake_draft_ctx
     runner.on_target_weights_replaced = lambda: events.append(("on_replaced",))
     runner.reset_encoder_cache = lambda: None

@@ -396,8 +396,8 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     if lilicorr:
         assert isinstance(spec, LiLiCorrSpeculator)
         monkeypatch.setattr(
-            spec.model,
-            "candidate_embeddings",
+            spec,
+            "target_embeddings",
             lambda ids: ids.float().unsqueeze(-1).expand(*ids.shape, 4),
             raising=False,
         )
@@ -411,7 +411,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
 
     expected_ids = candidates.view(3, 2, 4)
     expected_first = (
-        spec.model.candidate_embeddings(expected_ids)
+        spec.target_embeddings(expected_ids)
         if isinstance(spec, LiLiCorrSpeculator)
         else expected_ids
     )
@@ -849,7 +849,7 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
     spec.vllm_config = config
     assert spec.load_draft_model(target, set()) is model
     assert model.lm_head is (own_head if owned else target_head)
-    assert model.candidate_embeddings is embedding
+    assert spec.target_embeddings is embedding
     if owned:
         target.lm_head = None
         assert spec.load_draft_model(target, set()).lm_head is own_head
