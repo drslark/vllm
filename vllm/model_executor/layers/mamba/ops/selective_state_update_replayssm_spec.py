@@ -21,6 +21,9 @@ _IS_CUDA = tl.constexpr(torch.version.cuda is not None)
 # state and the recurrent path has the smaller state error there.
 REPLAY_TF2_MIN_TOKENS = 8
 
+# Explicit branch-local experiment.  The base branch keeps the TF32x2 path.
+REPLAY_FP16X2_EXPERIMENT = True
+
 
 @triton.jit
 def _replay_ring(
@@ -198,6 +201,65 @@ def _replay_ring_tf2(
 
 
 @triton.jit
+def _replay_ring_fp16x2(
+    S,
+    x_cache_ptr,
+    dt_cache_ptr,
+    B_cache_ptr,
+    ring_start,
+    num_tokens,
+    A,
+    offs_m,
+    offs_n,
+    dim,
+    dstate,
+    stride_x_cache_pos,
+    stride_x_cache_dim,
+    stride_dt_cache_pos,
+    stride_B_cache_pos,
+    stride_B_cache_dstate,
+    RING_BUFFER_LEN: tl.constexpr,
+    MAX_WINDOW: tl.constexpr,
+):
+    """Replay with an FP16 high/low split and FP16 MMA accumulation."""
+    TILE: tl.constexpr = 16
+    end = TILE if MAX_WINDOW <= TILE else num_tokens
+    for start in range(0, end, TILE):
+        j = start + tl.arange(0, TILE)
+        row = (ring_start + j) % RING_BUFFER_LEN
+        active = j < num_tokens
+        dt = tl.load(
+            dt_cache_ptr + row * stride_dt_cache_pos, mask=active, other=0.0
+        ).to(tl.float32)
+        x = tl.load(
+            x_cache_ptr
+            + row[:, None] * stride_x_cache_pos
+            + offs_m[None, :] * stride_x_cache_dim,
+            mask=active[:, None] & (offs_m[None, :] < dim),
+            other=0.0,
+        ).to(tl.float32)
+        B = tl.load(
+            B_cache_ptr
+            + row[:, None] * stride_B_cache_pos
+            + offs_n[None, :] * stride_B_cache_dstate,
+            mask=active[:, None] & (offs_n[None, :] < dstate),
+            other=0.0,
+        )
+        g = A * dt
+        total = tl.sum(g, axis=0)
+        scaled_x = (tl.exp(total - tl.cumsum(g, axis=0)) * dt)[:, None] * x
+        hi = scaled_x.to(tl.float16)
+        lo = ((scaled_x - hi.to(tl.float32)) * 2048.0).to(tl.float16)
+        rhs = B.to(tl.float16)
+        low_product = tl.dot(tl.trans(lo), rhs)
+        update = tl.dot(
+            tl.trans(hi), rhs, low_product * (1.0 / 2048.0)
+        )
+        S = S * tl.exp(total) + update
+    return S
+
+
+@triton.jit
 def _verify_recurrent(
     S,
     A,
@@ -300,6 +362,25 @@ def _verify_mma(S, x, dt, A, B, C):
     return out
 
 
+@triton.jit
+def _verify_mma_fp16x2(S, x, dt, A, B, C):
+    """Verify a chunk with an FP16 high/low split of the FP32 state."""
+    t = tl.arange(0, dt.shape[0])
+    dt_x = dt[:, None] * x
+    g = tl.cumsum(A * dt, axis=0)
+    causal = t[:, None] >= t[None, :]
+    decay = tl.exp(tl.where(causal, g[:, None] - g[None, :], -float("inf")))
+    cb = tl.dot(C, tl.trans(B))
+    hi = S.to(tl.float16)
+    lo = ((S - hi.to(tl.float32)) * 2048.0).to(tl.float16)
+    lhs = C.to(tl.float16)
+    low_product = tl.dot(lhs, tl.trans(lo))
+    cs = tl.dot(lhs, tl.trans(hi), low_product * (1.0 / 2048.0))
+    out = tl.exp(g)[:, None] * cs
+    out += tl.sum((cb * decay)[:, :, None] * dt_x[None, :, :], axis=1)
+    return out
+
+
 @triton.heuristics({"HAS_DT_BIAS": lambda args: args["dt_bias_ptr"] is not None})
 @triton.heuristics({"HAS_D": lambda args: args["D_ptr"] is not None})
 @triton.jit
@@ -363,6 +444,7 @@ def _replayssm_spec_kernel(
     HAS_D: tl.constexpr,
     DT_SOFTPLUS: tl.constexpr,
     REPLAY_TF2_MIN: tl.constexpr,
+    FP16X2_EXPERIMENT: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
     MMA_WIDTH: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
@@ -409,32 +491,55 @@ def _replayssm_spec_kernel(
     S = tl.load(state_ptrs, mask=state_mask, other=0.0).to(tl.float32)
 
     # Fast-forward the checkpoint over the tokens accepted since it was taken.
-    # TF32x2 is used only for long histories that remain in the ring. A flush
-    # reconstructs and publishes the state, so it stays on recurrent FP32.
-    use_tf2_replay = (
+    # The experimental FP16x2 or base TF32x2 path is used only for long
+    # histories that remain in the ring. A flush reconstructs and publishes
+    # the state, so it stays on recurrent FP32.
+    use_chunked_replay = (
         num_replay >= REPLAY_TF2_MIN
     ) & (num_replay + seqlen <= MAX_WINDOW)
-    if use_tf2_replay:
-        S = _replay_ring_tf2(
-            S,
-            x_cache_ptr,
-            dt_cache_ptr,
-            B_cache_ptr,
-            ring_start,
-            num_replay,
-            A,
-            offs_m,
-            offs_n,
-            dim,
-            dstate,
-            stride_x_cache_pos,
-            stride_x_cache_dim,
-            stride_dt_cache_pos,
-            stride_B_cache_pos,
-            stride_B_cache_dstate,
-            RING_BUFFER_LEN,
-            MAX_WINDOW,
-        )
+    if use_chunked_replay:
+        if FP16X2_EXPERIMENT:
+            S = _replay_ring_fp16x2(
+                S,
+                x_cache_ptr,
+                dt_cache_ptr,
+                B_cache_ptr,
+                ring_start,
+                num_replay,
+                A,
+                offs_m,
+                offs_n,
+                dim,
+                dstate,
+                stride_x_cache_pos,
+                stride_x_cache_dim,
+                stride_dt_cache_pos,
+                stride_B_cache_pos,
+                stride_B_cache_dstate,
+                RING_BUFFER_LEN,
+                MAX_WINDOW,
+            )
+        else:
+            S = _replay_ring_tf2(
+                S,
+                x_cache_ptr,
+                dt_cache_ptr,
+                B_cache_ptr,
+                ring_start,
+                num_replay,
+                A,
+                offs_m,
+                offs_n,
+                dim,
+                dstate,
+                stride_x_cache_pos,
+                stride_x_cache_dim,
+                stride_dt_cache_pos,
+                stride_B_cache_pos,
+                stride_B_cache_dstate,
+                RING_BUFFER_LEN,
+                MAX_WINDOW,
+            )
     else:
         S = _replay_ring_recurrent(
             S,
@@ -533,7 +638,10 @@ def _replayssm_spec_kernel(
             dt = tl.where(dt <= 20.0, softplus(dt), dt)
 
         x_f = x.to(tl.float32)
-        out = _verify_mma(S, x_f, dt, A, B, C)
+        if FP16X2_EXPERIMENT:
+            out = _verify_mma_fp16x2(S, x_f, dt, A, B, C)
+        else:
+            out = _verify_mma(S, x_f, dt, A, B, C)
         if HAS_D:
             out += x_f * D[None, :]
         tl.store(
@@ -696,6 +804,7 @@ def selective_state_update_replayssm_spec(
             *out.stride(),
             DT_SOFTPLUS=dt_softplus,
             REPLAY_TF2_MIN=REPLAY_TF2_MIN_TOKENS,
+            FP16X2_EXPERIMENT=REPLAY_FP16X2_EXPERIMENT,
             MAX_WINDOW=max_window,
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
@@ -744,6 +853,7 @@ def _replayssm_materialize_kernel(
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
+    FP16X2_EXPERIMENT: tl.constexpr,
 ):
     pid_r = tl.program_id(axis=0)
     pid_l = tl.program_id(axis=1)
@@ -774,7 +884,7 @@ def _replayssm_materialize_kernel(
         pid_h * stride_state_head + offs_m[:, None] * stride_state_dim + offs_n[None, :]
     )
     S = tl.load(state + src * state_slot_stride + offs_state, mask=mask, other=0.0)
-    S = _replay_ring(
+    replay_args = (
         S.to(tl.float32),
         x_cache
         + src * tl.load(x_cache_slot_strides + pid_l)
@@ -798,8 +908,11 @@ def _replayssm_materialize_kernel(
         stride_B_cache_pos,
         1,
         RING_BUFFER_LEN,
-        MAX_WINDOW=RING_BUFFER_LEN,
     )
+    if FP16X2_EXPERIMENT:
+        S = _replay_ring_fp16x2(*replay_args, MAX_WINDOW=RING_BUFFER_LEN)
+    else:
+        S = _replay_ring(*replay_args, MAX_WINDOW=RING_BUFFER_LEN)
     tl.store(state + dst * state_slot_stride + offs_state, S.to(STATE_DTYPE), mask=mask)
 
 
@@ -880,5 +993,6 @@ def replayssm_materialize(
         MAX_NUM_REQS=max_num_reqs,
         RING_BUFFER_LEN=ring_buffer_len,
         BLOCK_SIZE_M=block_size_m,
+        FP16X2_EXPERIMENT=REPLAY_FP16X2_EXPERIMENT,
         num_warps=4,
     )
