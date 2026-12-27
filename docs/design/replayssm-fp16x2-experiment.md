@@ -35,6 +35,56 @@ The stress matrix covers batch sizes 2, 8, 32 and 64, T values 4, 8, 16 and 32, 
 
 The raw stress result is stored at `D:\profilings\replayssm-chunked-verify\continuous\1227-fp16x2-branch\fp16x2-branch-stress.json`.
 
+## Real Nemotron tensor envelope
+
+The H200 Nemotron traces provide a stronger reference than random values. The
+stored range captures cover the real ReplaySSM shapes across layers 0, 11, 25,
+37 and 50.
+
+| Quantity | Observed maximum | FP16 finite limit divided by maximum |
+| --- | ---: | ---: |
+| Checkpoint state `S` | 5,871.4 | 11.16x |
+| Post-replay state `new` | 5,826.5 | 11.24x |
+| Replay `scaled_X` | 860.625 | 76.11x |
+| Verify projection `C @ S` | 13,890.98 | 4.72x |
+| Replay projection `C @ B` | 37.34 | 1,754x |
+
+The operation-level captures contain 251,658,240 state elements and 31,457,280
+`scaled_X` elements. Both have zero non-finite FP16 high or low conversions.
+The independent bounds capture contains 849,346,560 state elements and
+56,094,720 `scaled_X` elements. It also reports zero high-part and low-part
+conversion failures. The largest scaled residual after multiplying by 2048 is
+4,096 for state and 509.5 for `scaled_X`, both below 65,504.
+
+The source captures are under
+`D:\profilings\replayssm-chunked-verify\continuous\1227-fp16x2-branch\real-range`.
+The bounds table is from the H200 run on 2026-12-26. The operation ranges and
+spectra tables are from the same Nemotron trace family.
+
+## Envelope expansion
+
+To separate normal-range safety from the failure boundary, the branch was run
+on 54 H200 single-operator cases using the observed maxima as a scale of 1x.
+Each case varied batch 8, 32 and 64, T 4, 16 and 32, and window 16, 32 and 64.
+
+| Scale relative to observed maxima | Cases | FP16 conversion failures | Non-finite outputs |
+| --- | ---: | ---: | ---: |
+| 1x | 18 | 0 | 0 |
+| 2x | 18 | 0 | 0 |
+| 2.5x | 18 | 0 | 40 elements |
+| 3x | 18 | 55 elements | 2,764 elements |
+| 3.5x | 18 | 2,484 elements | 58,072 elements |
+| 4x | 18 | 26,459 elements | 377,376 elements |
+
+The 1x and 2x rows stayed finite through the complete kernel call. At 2.5x,
+rare failures appeared even before the state itself exceeded 65,504, which
+shows that the combined projection and MMA accumulation range matters. At 3x
+and above, the post-replay state crossed the FP16 limit in affected cases.
+
+The sweep results are stored at
+`D:\profilings\replayssm-chunked-verify\continuous\1227-fp16x2-branch\real-range\actual-envelope-focus.json`
+and `actual-envelope-focus2.json`.
+
 ## H200 single-operator performance
 
 The comparison uses identical CUDA Graph inputs and the same Triton harness. FP16x2 is faster when Verify dominates and Replay history is short. It becomes slower as the replay prefix approaches the window limit.
